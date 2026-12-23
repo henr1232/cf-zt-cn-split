@@ -10,8 +10,9 @@
 
 - 自动拉取最新中国大陆 IP 数据（来源：[soffchen/GeoIP2-CN](https://github.com/soffchen/GeoIP2-CN) 全运营商聚合版）
 - 自动拉取精选 CN 直连域名（来源：[Loyalsoldier/surge-rules](https://github.com/Loyalsoldier/surge-rules) `direct.txt`）
-- 每次同步读取当前设备策略，保留非脚本托管规则（exclude 模式下确保 16 条默认排除规则），并用最新 CN CIDR 替换上次托管的 CN 项
-- 只 PATCH 当前分流字段；合并后超过 4,000 条时在发送更新前停止，不截断或覆盖现有规则
+- 每次同步默认设备策略；配置 `CF_PROFILE_ID` 时，同一轮也同步指定的自定义设备策略
+- 对每个策略分别保留非脚本托管规则（exclude 模式下确保 16 条默认排除规则），并用最新 CN CIDR 替换上次托管项
+- 只 PATCH 当前分流字段；某个策略合并后超过 4,000 条时跳过该策略写入，不截断或覆盖其现有规则
 - 支持 `exclude`（CN 直连）和 `include`（仅 CN 走 WARP）两种模式
 - 通过 GitHub Actions 定时自动运行，无需手动维护
 
@@ -23,10 +24,11 @@
 soffchen/GeoIP2-CN（完整有效唯一 CIDR）  Loyalsoldier/surge-rules（仅 TARGET_DOMAIN_N > 0 时读取）
                          ↓
                  cf-zt-cn-split.py
-                         ↓ GET 当前策略并合并：保留非托管项、替换脚本托管 CN 项
-                         ↓ 若总数 > 4,000：停止，不发送更新
-                         ↓ PATCH 仅当前字段（exclude / include）
-                 Cloudflare 设备策略
+                         ↓ 分别 GET 默认策略和已配置的自定义策略
+                         ↓ 对每个策略保留非托管项、替换脚本托管 CN 项
+                         ↓ 单个策略若总数 > 4,000：跳过该策略写入
+                         ↓ 分别 PATCH 该策略的当前字段（exclude / include）
+                 Cloudflare 设备策略（默认 + 可选自定义）
 ```
 
 ### 分流优先级逻辑
@@ -66,7 +68,7 @@ soffchen/GeoIP2-CN（完整有效唯一 CIDR）  Loyalsoldier/surge-rules（仅 
 |---|---|---|
 |`CF_API_TOKEN`|限定目标 Cloudflare 账户，具备 `Zero Trust Read` 与 `Zero Trust Write` 权限|必填|
 |`CF_ACCOUNT_ID`|Cloudflare 账户 ID|必填|
-|`CF_PROFILE_ID`|自定义设备策略 ID；留空则使用默认策略|可选|
+|`CF_PROFILE_ID`|要额外同步的自定义设备策略 ID；默认策略始终同步|工作流必填|
 
 #### 如何获取 API Token
 
@@ -77,7 +79,7 @@ soffchen/GeoIP2-CN（完整有效唯一 CIDR）  Loyalsoldier/surge-rules（仅 
 
 ### 3. 启用 GitHub Actions
 
-进入仓库 **Actions** 标签页，启用 Workflow。默认每周日 UTC 03:00（北京时间 11:00）运行，也可手动触发。若 `CF_API_TOKEN` 或 `CF_ACCOUNT_ID` 尚未配置，工作流会运行离线测试并跳过 Cloudflare 同步。
+进入仓库 **Actions** 标签页，启用 Workflow。默认每周日 UTC 03:00（北京时间 11:00）运行，也可手动触发。每轮同步默认设备策略和 `CF_PROFILE_ID` Secret 指定的自定义策略。若三个必需 Secret 任一缺失，工作流失败并跳过 Cloudflare 同步。
 
 -----
 
@@ -94,8 +96,9 @@ soffchen/GeoIP2-CN（完整有效唯一 CIDR）  Loyalsoldier/surge-rules（仅 
 
 ### 设备策略（PROFILE_ID）
 
-- **留空**：更新默认设备策略的 Split Tunnels 规则
-- **填写策略 ID**：更新指定的自定义设备策略
+- 默认设备策略始终参与同步
+- 设置 `CF_PROFILE_ID` Secret：在同一轮中另外同步该 ID 对应的自定义设备策略
+- 每个策略单独核算 4,000 条上限；超限时该策略不写入，其他策略仍会尝试同步
 
 -----
 
@@ -108,7 +111,7 @@ Cloudflare Zero Trust Split Tunnels 单策略最多支持 **4,000 条**规则。
 |非托管现有规则|保留当前策略中的全部条目；exclude 模式确保 16 条默认项|Cloudflare 当前设备策略|
 |域名规则（`host`）|`TARGET_DOMAIN_N` 条（当前 0）|Loyalsoldier `direct.txt`|
 |CN IP 规则（`address`）|源文件全部有效且唯一的 CIDR（当前约 3,860 条）|soffchen `CN-ip-cidr.txt`|
-|总计|必须 ≤ 4,000 条；超出则整次同步停止|—|
+|单个策略总计|必须 ≤ 4,000 条；超出时跳过该策略写入|—|
 
 > 新托管规则使用 `cf-zt-cn-split: CN IP` / `cf-zt-cn-split: CN Domain` 描述；旧版的 `CN IP` / `CN Domain` 标记会在下次运行时迁移替换。已有非托管条目（包括用户自己的路由）不会被清除。
 > 当前 `TARGET_DOMAIN_N = 0`，域名规则关闭，因此脚本只读取 IP 源；若后续启用域名规则，域名先于 IP 加入。脚本不会为通过配额而截断源数据。
@@ -143,7 +146,7 @@ pip install -r requirements.txt
 # 设置环境变量
 export CF_API_TOKEN="your_api_token"
 export CF_ACCOUNT_ID="your_account_id"
-export CF_PROFILE_ID=""   # 留空使用默认策略
+export CF_PROFILE_ID="your-custom-profile-id"   # 可选；默认策略始终同步，填写后同时同步该自定义策略
 export MODE="exclude"
 
 # 运行脚本
@@ -165,7 +168,7 @@ python cf-zt-cn-split.py
 
 ## GitHub Actions 定时任务
 
-默认配置为**每周日** UTC 03:00（北京时间 11:00）自动运行（cron：`0 3 * * 0`），也可在 Actions 页面点击 **Run workflow** 手动触发。
+默认配置为**每周日** UTC 03:00（北京时间 11:00）自动运行（cron：`0 3 * * 0`），也可在 Actions 页面点击 **Run workflow** 手动触发。每轮同步默认设备策略与 Actions Secret `CF_PROFILE_ID` 指定的自定义设备策略；若缺少该 Secret，则工作流失败并跳过同步。
 
 如需修改定时频率，编辑 `.github/workflows/` 下 workflow 文件中的 `cron` 表达式。
 
@@ -177,7 +180,7 @@ python cf-zt-cn-split.py
 A：不需要，Cloudflare Zero Trust 策略更新后会自动下发到已连接的 WARP 客户端。
 
 **Q：报错 `invalid number of rules, number of rules cannot be greater than 4000`？**  
-A：当前策略中的非托管规则加上默认项和最新 CN 规则超过 4,000 条时，脚本会在 PATCH 前退出，不截断数据源，也不更新 Cloudflare。请检查规则总数或调整数据源后再运行。
+A：某个策略中的非托管规则加上默认项和最新 CN 规则超过 4,000 条时，脚本会在该策略 PATCH 前跳过写入，不截断数据源；同一轮的其他策略仍会尝试同步。请检查超限策略的规则总数或调整数据源后再运行。
 
 **Q：报错 `invalid exclude value` 或 `invalid domain name`？**  
 A：API payload 格式错误或域名包含非法字符，请确保使用最新版本脚本（已内置正则过滤）。

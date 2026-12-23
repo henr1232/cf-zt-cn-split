@@ -114,6 +114,75 @@ class SyncTests(unittest.TestCase):
             state,
         )
 
+    def test_configured_profiles_always_includes_default_and_optional_custom(self):
+        sync.PROFILE_ID = "custom-policy-id"
+        self.assertEqual(sync.configured_profile_ids(), ["", "custom-policy-id"])
+        sync.PROFILE_ID = ""
+        self.assertEqual(sync.configured_profile_ids(), [""])
+
+    def test_both_profiles_sync_with_separate_preserved_rules(self):
+        default_url = sync.api_url_for_profile("")
+        custom_url = sync.api_url_for_profile("custom-policy-id")
+        defaults = [entry.copy() for entry in sync.DEFAULT_EXCLUDE_ENTRIES]
+        states = {
+            default_url: defaults + [{"address": "198.51.100.0/24", "description": "default manual"}],
+            custom_url: defaults + [{"address": "203.0.113.0/24", "description": "custom manual"}],
+        }
+        for routes in states.values():
+            routes.append({"address": "192.0.2.0/24", "description": "cf-zt-cn-split: CN IP"})
+
+        def fake_get(url, **kwargs):
+            return FakeResponse(body={"success": True, "result": {"exclude": states[url].copy()}})
+
+        def fake_patch(url, json, **kwargs):
+            self.assertEqual(set(json), {"exclude"})
+            states[url] = json["exclude"]
+            return FakeResponse(body={"success": True})
+
+        with patch.object(sync.requests, "get", side_effect=fake_get), patch.object(
+            sync.requests, "patch", side_effect=fake_patch
+        ) as patch_request:
+            sync.sync_profiles(["192.0.2.128/25"], [], ["", "custom-policy-id"])
+
+        self.assertEqual([call.args[0] for call in patch_request.call_args_list], [default_url, custom_url])
+        for url in (default_url, custom_url):
+            self.assertTrue(all(default in states[url] for default in defaults))
+            self.assertIn({"address": "192.0.2.128/25", "description": "cf-zt-cn-split: CN IP"}, states[url])
+            self.assertNotIn({"address": "192.0.2.0/24", "description": "cf-zt-cn-split: CN IP"}, states[url])
+            self.assertEqual(len(states[url]), len({sync.route_key(entry) for entry in states[url]}))
+        self.assertIn({"address": "198.51.100.0/24", "description": "default manual"}, states[default_url])
+        self.assertIn({"address": "203.0.113.0/24", "description": "custom manual"}, states[custom_url])
+
+    def test_over_limit_profile_is_skipped_while_other_profile_is_synced(self):
+        sync.MAX_RULES = len(sync.DEFAULT_EXCLUDE_ENTRIES) + 2
+        states = {
+            "": [entry.copy() for entry in sync.DEFAULT_EXCLUDE_ENTRIES]
+            + [{"address": "198.51.100.0/24", "description": "user-owned"}],
+            "custom-policy-id": [entry.copy() for entry in sync.DEFAULT_EXCLUDE_ENTRIES],
+        }
+        original_default = [entry.copy() for entry in states[""]]
+        patched_urls = []
+
+        def fake_get(profile_id=None):
+            return [entry.copy() for entry in states[profile_id]]
+
+        def fake_patch(url, json, **kwargs):
+            patched_urls.append(url)
+            states["custom-policy-id"] = json["exclude"]
+            return FakeResponse(body={"success": True})
+
+        with patch.object(sync, "get_current_routes", side_effect=fake_get), patch.object(
+            sync.requests, "patch", side_effect=fake_patch
+        ):
+            with self.assertRaisesRegex(RuntimeError, "默认配置档"):
+                sync.sync_profiles(
+                    ["192.0.2.0/24", "203.0.113.0/24"], [], ["", "custom-policy-id"]
+                )
+
+        self.assertEqual(patched_urls, [sync.api_url_for_profile("custom-policy-id")])
+        self.assertEqual(states[""], original_default)
+        self.assertEqual(len(states["custom-policy-id"]), sync.MAX_RULES)
+
 
 if __name__ == "__main__":
     unittest.main()

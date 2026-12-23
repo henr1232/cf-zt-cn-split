@@ -58,12 +58,6 @@ def validate_config():
         raise ValueError(f"非法 MODE: {MODE}，只允许 {'/'.join(sorted(ALLOWED_MODES))}")
 
 
-def api_url():
-    """返回默认或指定自定义设备策略的 API URL。"""
-    base = f"{API_BASE}/accounts/{ACCOUNT_ID}/devices/policy"
-    return f"{base}/{PROFILE_ID}" if PROFILE_ID else base
-
-
 def api_headers():
     return {
         "Authorization": f"Bearer {CF_API_TOKEN}",
@@ -147,9 +141,19 @@ def is_managed_route(entry):
     )
 
 
-def get_current_routes():
+def api_url_for_profile(profile_id):
+    """返回指定策略的 API URL；空 ID 表示默认策略。"""
+    base = f"{API_BASE}/accounts/{ACCOUNT_ID}/devices/policy"
+    return f"{base}/{profile_id}" if profile_id else base
+
+
+def get_current_routes(profile_id=None):
     """读取当前模式路由；读取失败时立即停止，绝不以空列表覆盖。"""
-    response = requests.get(api_url(), headers=api_headers(), timeout=(10, 60))
+    if profile_id is None:
+        profile_id = PROFILE_ID
+    response = requests.get(
+        api_url_for_profile(profile_id), headers=api_headers(), timeout=(10, 60)
+    )
     response.raise_for_status()
     try:
         body = response.json()
@@ -219,20 +223,23 @@ def prepare_routes(current_routes, cidrs, domains):
     return routes, removed_managed, len(preserved) - defaults_added, defaults_added, len(new_entries)
 
 
-def update_split_tunnels(cidrs, domains):
-    current = get_current_routes()
+def update_split_tunnels(cidrs, domains, profile_id=None):
+    if profile_id is None:
+        profile_id = PROFILE_ID
+    profile_name = "默认配置档" if not profile_id else f"自定义配置档 {profile_id}"
+    current = get_current_routes(profile_id)
     routes, old_managed, retained, defaults_added, new_managed = prepare_routes(
         current, cidrs, domains
     )
     print(
-        f"   保留非托管规则：{retained} 条 | 补回默认规则：{defaults_added} 条 | "
+        f"   [{profile_name}] 保留非托管规则：{retained} 条 | 补回默认规则：{defaults_added} 条 | "
         f"替换托管旧规则：{old_managed} 条 | 新托管规则：{new_managed} 条"
     )
-    print(f"   合计：{len(routes)} 条 | Mode: {MODE}")
+    print(f"   [{profile_name}] 合计：{len(routes)} 条 | Mode: {MODE}")
 
     # 只 PATCH 当前模式字段；不再 PUT 整份规则数组，也不截断用户规则。
     response = requests.patch(
-        api_url(),
+        api_url_for_profile(profile_id),
         json={MODE: routes},
         headers=api_headers(),
         timeout=(10, 60),
@@ -252,17 +259,43 @@ def update_split_tunnels(cidrs, domains):
         if body.get("errors"):
             print(f"   错误详情：{body['errors']}")
         response.raise_for_status()
-        raise SystemExit(1)
+        raise RuntimeError("Cloudflare API 更新未成功")
 
     # 写入后读回核验数量和地址集合；若 API 返回不一致则让工作流标记失败。
-    actual = get_current_routes()
+    actual = get_current_routes(profile_id)
     expected_keys = {route_key(entry) for entry in routes}
     actual_keys = {route_key(entry) for entry in actual}
     if len(actual) != len(routes) or actual_keys != expected_keys:
         raise RuntimeError(
             f"Cloudflare 更新后读回校验不匹配：提交 {len(routes)} 条，读回 {len(actual)} 条"
         )
-    print(f"✅ 同步并验证成功！{len(actual)} 条路由 | Mode: {MODE}")
+    print(f"✅ [{profile_name}] 同步并验证成功！{len(actual)} 条路由 | Mode: {MODE}")
+
+
+def configured_profile_ids():
+    """默认策略始终同步；配置 CF_PROFILE_ID 时再同步该自定义策略。"""
+    profiles = [""]
+    custom_profile_id = PROFILE_ID.strip()
+    if custom_profile_id and custom_profile_id not in profiles:
+        profiles.append(custom_profile_id)
+    return profiles
+
+
+def sync_profiles(cidrs, domains, profile_ids=None):
+    """逐档同步；任一档失败时仍尝试其余档，最后以失败状态结束。"""
+    if profile_ids is None:
+        profile_ids = configured_profile_ids()
+    errors = []
+    for profile_id in profile_ids:
+        profile_name = "默认配置档" if not profile_id else f"自定义配置档 {profile_id}"
+        try:
+            update_split_tunnels(cidrs, domains, profile_id=profile_id)
+        except Exception as exc:
+            print(f"❌ [{profile_name}] 同步失败：{exc}")
+            errors.append((profile_name, exc))
+    if errors:
+        names = "、".join(name for name, _ in errors)
+        raise RuntimeError(f"以下配置档同步失败：{names}") from errors[0][1]
 
 
 def main():
@@ -272,7 +305,7 @@ def main():
     domains = get_cn_domains() if TARGET_DOMAIN_N > 0 else []
     if TARGET_DOMAIN_N == 0:
         print("   域名规则已关闭（TARGET_DOMAIN_N=0）")
-    update_split_tunnels(cidrs, domains)
+    sync_profiles(cidrs, domains)
 
 
 if __name__ == "__main__":
