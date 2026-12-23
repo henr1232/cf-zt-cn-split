@@ -33,7 +33,24 @@ jobs:
       - name: 安装依赖
         run: pip install --disable-pip-version-check -r requirements.txt
 
+      - name: 运行离线单元测试
+        run: python -m unittest discover -s tests -v
+
+      - name: 检查 Cloudflare 配置
+        id: cloudflare_config
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_API_TOKEN" ] && [ -n "$CF_ACCOUNT_ID" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CF_API_TOKEN 或 CF_ACCOUNT_ID 未配置；本次跳过 Cloudflare 同步。"
+          fi
+
       - name: 运行同步脚本
+        if: steps.cloudflare_config.outputs.available == 'true'
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
